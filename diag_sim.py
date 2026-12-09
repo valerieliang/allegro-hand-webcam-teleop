@@ -8,11 +8,10 @@ Usage
     python diag_sim.py --mode finger   # one finger group at a time
     python diag_sim.py --kp 10 --kd 5 --hz 60
 
-ZOH stability: control rate must be well above joint natural frequency.
-Natural frequency with kp=10, I_eff=0.007 kg*m^2: omega_n=37.7 rad/s.
-At 15 Hz control: UNSTABLE (omega_n*T=2.5, limit is 1.0).
-At 60 Hz control: STABLE  (omega_n*T=0.63).
-Default is now 60 Hz.
+Gains: PyBullet's positionGain / velocityGain are dimensionless constraint
+gains, not N*m/rad. Keep kp <= 1.0 (default 0.3) and kd around 1.0; kp=10
+makes joints stall at ~0.65 rad for a 1.0 rad command and jitter.
+Use --mode sweep with --kp/--kd to compare settings (watch err[1] / maxerr).
 """
 
 from __future__ import annotations

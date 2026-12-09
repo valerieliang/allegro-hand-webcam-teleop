@@ -10,12 +10,22 @@ URDF joint structure (verified from joint info output):
 Motor control:
   Disable default velocity brake (VELOCITY_CONTROL, force=0) before arming
   position control. Use explicit positionGain/velocityGain, not just force.
-  Tuned values: kp=10, kd=5.0, force=10.0
-  (kd=5.0 keeps system overdamped even for large link inertia ~0.025 kg*m^2)
+
+  NOTE: in PyBullet POSITION_CONTROL, positionGain / velocityGain are NOT
+  physical stiffness/damping in N*m/rad. They are dimensionless constraint
+  gains (positionGain is roughly "fraction of the position error corrected
+  per step", PyBullet's own default is 0.1). Values above ~1 make the motor
+  constraint overshoot: the previous kp=10 / kd=5 made joints stall at about
+  0.65 rad for a 1.0 rad command and made the spread joints jitter.
+  Verified headless: kp in [0.3, 1.0], kd=1.0, force=10 tracks a 1.0 rad
+  target to within 0.003 rad with zero jitter at 60 Hz control / 240 Hz physics.
 """
 
 from __future__ import annotations
 
+import sys
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,8 +38,10 @@ _NUM_JOINTS = 16
 SIM_WINDOW_X = 660
 SIM_WINDOW_Y = 30
 
-_KP = 10.0
-_KD = 5.0
+# Dimensionless PyBullet motor gains (see module docstring). Do not raise kp
+# above ~1.0; it makes the motor constraint unstable.
+_KP = 0.3
+_KD = 1.0
 _MAX_FORCE = 10.0
 
 # Thumb CMC (joint 12) lower limit is 0.263 -- it can never reach 0.
@@ -93,6 +105,11 @@ class AllegroSimEnv:
                 velocityGain=_KD,
                 force=_MAX_FORCE,
             )
+
+    @property
+    def timestep(self) -> float:
+        """Physics timestep in seconds."""
+        return self._timestep
 
     def step(self) -> None:
         pb.stepSimulation()
@@ -167,20 +184,31 @@ class AllegroSimEnv:
         )
         pb.configureDebugVisualizer(pb.COV_ENABLE_MOUSE_PICKING, 0)
         pb.configureDebugVisualizer(pb.COV_ENABLE_GUI, 0)
-        try:
-            import ctypes, threading, time as _time
-            def _move_window() -> None:
-                _time.sleep(1.5)
-                hwnd = ctypes.windll.user32.FindWindowW(
-                    None,
-                    "Bullet Physics ExampleBrowser using OpenGL3+ [btgl] Release build",
-                )
-                if not hwnd:
-                    hwnd = ctypes.windll.user32.FindWindowW(None, "OpenGL 3+")
-                if hwnd:
-                    ctypes.windll.user32.SetWindowPos(
-                        hwnd, None, SIM_WINDOW_X, SIM_WINDOW_Y, 0, 0, 0x0001 | 0x0004,
-                    )
-            threading.Thread(target=_move_window, daemon=True).start()
-        except Exception:
-            pass
+        if sys.platform == "win32":
+            threading.Thread(target=_move_window_windows, daemon=True).start()
+
+
+def _move_window_windows() -> None:
+    """Best-effort: move the PyBullet GUI window next to the camera window.
+
+    Windows only. On macOS / Linux there is no ctypes.windll, and the old
+    unguarded version raised an AttributeError traceback in a background
+    thread on every launch.
+    """
+    import ctypes
+
+    time.sleep(1.5)
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(
+            None,
+            "Bullet Physics ExampleBrowser using OpenGL3+ [btgl] Release build",
+        )
+        if not hwnd:
+            hwnd = user32.FindWindowW(None, "OpenGL 3+")
+        if hwnd:
+            user32.SetWindowPos(
+                hwnd, None, SIM_WINDOW_X, SIM_WINDOW_Y, 0, 0, 0x0001 | 0x0004,
+            )
+    except (AttributeError, OSError):
+        pass

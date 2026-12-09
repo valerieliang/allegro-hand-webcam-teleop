@@ -1,6 +1,8 @@
 """Map retargeted human hand angles to Allegro Hand joint commands.
 
-Allegro Hand right -- 16 revolute joints, verified from URDF info:
+Allegro Hand right -- 16 revolute joints.  Joint limits are read from the
+URDF itself (single source of truth); joint_limits.yaml only holds the safety
+margin and the per-step velocity cap.  Reference values from the shipped URDF:
 -------------------------------------------------------------------
 Joints 0-3:   finger 0 (index)  [spread, mcp, pip, dip]
               spread lo=-0.47  hi=0.47
@@ -16,6 +18,11 @@ Joints 12-15: thumb
               lat (13): lo=-0.105 hi=1.163
               mcp (14): lo=-0.189 hi=1.644
               ip  (15): lo=-0.162 hi=1.719
+
+Spread sign convention (verified in PyBullet with curled fingers): a positive
+command spreads the INDEX away from the middle finger but moves the RING
+TOWARD the middle finger.  retargeting.py reports abduction as positive =
+away from the middle finger for every finger, so the ring sign is flipped here.
 
 NOTE: This URDF has 3 non-thumb fingers (index/middle/ring).
 Pinky retarget values (indices 12-15) are unused.
@@ -38,12 +45,22 @@ retargeting.py flat array (19 elements)
 from __future__ import annotations
 
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 import yaml
 
-_LIMITS_PATH = Path("kinematics/joint_limits.yaml")
+# Resolve defaults relative to the repository root, not the current directory,
+# so the controller works no matter where the program is launched from.
+_ROOT = Path(__file__).resolve().parents[1]
+_LIMITS_PATH = _ROOT / "kinematics" / "joint_limits.yaml"
+_URDF_PATH = _ROOT / "simulation" / "assets" / "allegro" / "allegro_hand_right.urdf"
+_NUM_JOINTS = 16
+
+# Allegro joints whose positive direction is opposite to "away from middle".
+# Index (0) and middle (4): + is away.  Ring (8): + is toward the middle.
+_SPREAD_SIGN = {0: 1.0, 4: 1.0, 8: -1.0}
 
 # ------------------------------------------------------------------
 # Allegro joint -> retarget flat-array index, for joints 0-11.
@@ -67,20 +84,38 @@ _FINGER_MAP: list[int] = [
     10,  # joint 11: dip    <- retarget[10] ring dip_flexion
 ]
 
-# Limit metadata for joints 0-11 only (thumb handled separately).
-_FINGER_JOINT_META: list[tuple[str, str]] = [
-    ("index",  "mcp_abduction"), ("index",  "mcp_flexion"),
-    ("index",  "pip_flexion"),   ("index",  "dip_flexion"),
-    ("middle", "mcp_abduction"), ("middle", "mcp_flexion"),
-    ("middle", "pip_flexion"),   ("middle", "dip_flexion"),
-    ("ring",   "mcp_abduction"), ("ring",   "mcp_flexion"),
-    ("ring",   "pip_flexion"),   ("ring",   "dip_flexion"),
-]
-
 # Thumb CMC URDF limits -- CMC must stay in [lo, hi].
 _THUMB_CMC_LO  = 0.263
 _THUMB_CMC_HI  = 1.396
 _THUMB_CMC_MID = (_THUMB_CMC_LO + _THUMB_CMC_HI) / 2.0   # 0.829
+
+# Thumb joint 13 (lateral) URDF range; its midpoint is the centre of the
+# CMC-coupled swing below.  (It used to reuse the CMC midpoint, 0.829, which
+# is outside the middle of this joint's range.)
+_THUMB_LAT_MID = (-0.105 + 1.163) / 2.0                  # 0.529
+
+
+def load_urdf_joint_limits(urdf_path: str | Path = _URDF_PATH) -> tuple[np.ndarray, np.ndarray]:
+    """Read lower/upper limits for joint_0.0 .. joint_15.0 from the URDF."""
+    root = ET.parse(str(urdf_path)).getroot()
+    lo = np.full(_NUM_JOINTS, np.nan)
+    hi = np.full(_NUM_JOINTS, np.nan)
+    for joint in root.iter("joint"):
+        name = joint.get("name", "")
+        if joint.get("type") != "revolute" or not name.startswith("joint_"):
+            continue
+        try:
+            idx = int(float(name[len("joint_"):]))
+        except ValueError:
+            continue
+        limit = joint.find("limit")
+        if limit is None or not 0 <= idx < _NUM_JOINTS:
+            continue
+        lo[idx] = float(limit.get("lower"))
+        hi[idx] = float(limit.get("upper"))
+    if np.isnan(lo).any() or np.isnan(hi).any():
+        raise ValueError(f"Could not read all {_NUM_JOINTS} joint limits from {urdf_path}")
+    return lo, hi
 
 
 class AllegroController:
@@ -91,56 +126,38 @@ class AllegroController:
     limits_path:
         Path to ``kinematics/joint_limits.yaml``.
     control_rate_hz:
-        Control loop frequency; used with ``max_joint_delta_rad`` for velocity
-        capping.
+        Control loop frequency (informational; the velocity cap is applied
+        per control step via ``max_joint_delta_rad``).
+    urdf_path:
+        Allegro URDF the joint limits are read from.
     """
 
     def __init__(
         self,
         limits_path: str | Path = _LIMITS_PATH,
         control_rate_hz: float = 60.0,
+        urdf_path: str | Path = _URDF_PATH,
     ) -> None:
         with open(limits_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f)
+            raw = yaml.safe_load(f) or {}
 
         safety = raw.get("safety", {})
         self._margin = float(safety.get("margin_rad", 0.087))
         self._max_delta = float(safety.get("max_joint_delta_rad", 0.175))
 
-        self._lo = np.zeros(16, dtype=np.float64)
-        self._hi = np.zeros(16, dtype=np.float64)
+        # Soft limits: URDF hard limits pulled in by the safety margin.
+        urdf_lo, urdf_hi = load_urdf_joint_limits(urdf_path)
+        self._lo = urdf_lo + self._margin
+        self._hi = urdf_hi - self._margin
 
-        fingers_cfg = raw["fingers"]
-
-        # Joints 0-11: three fingers.
-        for i, (finger, role) in enumerate(_FINGER_JOINT_META):
-            jc = fingers_cfg[finger][role]
-            self._lo[i] = float(jc["min"]) + self._margin
-            self._hi[i] = float(jc["max"]) - self._margin
-
-        # Joint 12: thumb CMC -- URDF lower bound is 0.263, must stay positive.
-        self._lo[12] = _THUMB_CMC_LO + self._margin
-        self._hi[12] = _THUMB_CMC_HI - self._margin
-
-        # Joint 13: thumb lateral spread -- reuse CMC range as proxy.
-        tc = fingers_cfg["thumb"]
-        j13 = tc["cmc_flexion"]
-        self._lo[13] = float(j13["min"]) + self._margin
-        self._hi[13] = float(j13["max"]) - self._margin
-
-        # Joint 14: thumb MCP flexion.
-        j14 = tc["mcp_flexion"]
-        self._lo[14] = float(j14["min"]) + self._margin
-        self._hi[14] = float(j14["max"]) - self._margin
-
-        # Joint 15: thumb IP flexion.
-        j15 = tc["ip_flexion"]
-        self._lo[15] = float(j15["min"]) + self._margin
-        self._hi[15] = float(j15["max"]) - self._margin
-
-        self._prev = np.zeros(16, dtype=np.float64)
+        self._prev = np.zeros(_NUM_JOINTS, dtype=np.float64)
         # Initialise thumb CMC at midpoint so it starts naturally opposed.
         self._prev[12] = _THUMB_CMC_MID
+
+    @property
+    def soft_limits(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return copies of the (lower, upper) soft joint limits in radians."""
+        return self._lo.copy(), self._hi.copy()
 
     def retargeted_to_allegro(self, retargeted: np.ndarray) -> np.ndarray:
         """Convert a 19-element retargeting flat array to 16 Allegro angles.
@@ -166,6 +183,8 @@ class AllegroController:
         # Fingers (joints 0-11).
         for allegro_idx, retarget_idx in enumerate(_FINGER_MAP):
             cmd[allegro_idx] = float(retargeted[retarget_idx])
+        for spread_idx, sign in _SPREAD_SIGN.items():
+            cmd[spread_idx] *= sign
 
         # Thumb joint 12: CMC rotation.
         # Human CMC flexion retarget[16] is in [0, pi].
@@ -175,7 +194,7 @@ class AllegroController:
         cmd[12] = _THUMB_CMC_LO + cmc_norm * (_THUMB_CMC_HI - _THUMB_CMC_LO)
 
         # Thumb joint 13: lateral spread derived from CMC -- invert for opposition.
-        cmd[13] = _THUMB_CMC_MID - (cmd[12] - _THUMB_CMC_MID) * 0.4
+        cmd[13] = _THUMB_LAT_MID - (cmd[12] - _THUMB_CMC_MID) * 0.4
 
         # Thumb joints 14-15: direct from retargeting.
         cmd[14] = float(retargeted[17])

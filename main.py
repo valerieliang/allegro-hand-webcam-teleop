@@ -1,4 +1,4 @@
-"""Entry point: webcam hand tracking → retargeting → Allegro Hand simulation."""
+"""Entry point: webcam hand tracking -> retargeting -> Allegro Hand simulation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,13 @@ import yaml
 
 from control.teleop_loop import TeleopConfig, TeleopLoop
 
-CONFIG_PATH = Path("config.yaml")
+# Resolve everything relative to this file so the program works from any
+# working directory (it used to require running from the repository root).
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.yaml"
+
+# Config values that are file paths; relative ones are anchored at ROOT.
+_PATH_FIELDS = ("model_asset_path", "urdf_path", "limits_path")
 
 
 def load_config(path: Path = CONFIG_PATH) -> TeleopConfig:
@@ -24,7 +30,15 @@ def load_config(path: Path = CONFIG_PATH) -> TeleopConfig:
     valid_fields = TeleopConfig.__dataclass_fields__.keys()
     filtered = {k: v for k, v in raw.items() if k in valid_fields}
 
-    return TeleopConfig(**filtered)
+    config = TeleopConfig(**filtered)
+
+    # Anchor relative paths (including the dataclass defaults) at ROOT.
+    for key in _PATH_FIELDS:
+        value = getattr(config, key)
+        if value and not Path(value).is_absolute():
+            setattr(config, key, str(ROOT / value))
+
+    return config
 
 
 def main() -> None:

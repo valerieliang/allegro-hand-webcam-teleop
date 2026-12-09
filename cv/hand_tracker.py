@@ -30,6 +30,10 @@ class HandLandmarks:
     score: float
     landmarks: list[Landmark]
     raw_landmarks: Any
+    # Source frame width / height. MediaPipe landmarks are normalized to the
+    # frame, so x and y have different pixel scales unless this is known.
+    # retargeting.py uses it to undo that anisotropy before measuring angles.
+    aspect_ratio: float = 1.0
 
 
 class HandTracker:
@@ -86,10 +90,12 @@ class HandTracker:
 
     def detect(self, frame_bgr: np.ndarray) -> list[HandLandmarks]:
         """Detect hands in a BGR frame."""
+        frame_h, frame_w = frame_bgr.shape[:2]
+        aspect = frame_w / frame_h if frame_h else 1.0
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         frame_rgb.flags.writeable = False
         if self._backend == "tasks":
-            return self._detect_with_tasks(frame_rgb)
+            return self._detect_with_tasks(frame_rgb, aspect)
 
         results = self._hands.process(frame_rgb)
         if not results.multi_hand_landmarks:
@@ -115,18 +121,25 @@ class HandTracker:
                         for point in raw_landmarks.landmark
                     ],
                     raw_landmarks=raw_landmarks,
+                    aspect_ratio=aspect,
                 )
             )
 
         return detected
 
-    def _detect_with_tasks(self, frame_rgb: np.ndarray) -> list[HandLandmarks]:
+    def _detect_with_tasks(
+        self,
+        frame_rgb: np.ndarray,
+        aspect: float = 1.0,
+    ) -> list[HandLandmarks]:
         """Detect hands with the MediaPipe Tasks API."""
         image = self._image_module.Image(
             image_format=self._image_module.ImageFormat.SRGB,
             data=np.ascontiguousarray(frame_rgb),
         )
-        self._timestamp_ms += 1
+        # VIDEO mode needs strictly increasing timestamps; use real time so the
+        # tracker sees the true frame spacing.
+        self._timestamp_ms = max(self._timestamp_ms + 1, int(time.monotonic() * 1000))
         results = self._hands.detect_for_video(image, self._timestamp_ms)
         if not results.hand_landmarks:
             return []
@@ -150,6 +163,7 @@ class HandTracker:
                         for point in hand_landmarks
                     ],
                     raw_landmarks=None,
+                    aspect_ratio=aspect,
                 )
             )
 

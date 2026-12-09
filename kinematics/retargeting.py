@@ -9,6 +9,12 @@ All landmark positions are made wrist-relative before any angle computation:
 landmark[i] -= landmark[0].  This makes the angles invariant to where the
 hand sits in the camera frame and to overall hand scale.
 
+MediaPipe landmarks are normalized by the frame width (x, z) and height (y),
+so on a 16:9 frame a unit step in x is 1.78x shorter than a unit step in y.
+Angles measured directly in that space are distorted, so x and z are scaled
+by ``HandLandmarks.aspect_ratio`` (width / height) first, which makes the
+coordinates isotropic.
+
 Output format
 -------------
 A ``JointAngles`` dataclass with one field per finger.  Each finger holds a
@@ -25,7 +31,9 @@ abduction field -- thumb opposition is a separate concern).
 Angle sign convention
 ---------------------
 All flexion angles are non-negative (0 = fully extended, pi = fully curled).
-Abduction is signed: positive = spreading away from middle finger.
+Abduction is signed: positive = spreading away from the middle finger, for
+every finger, regardless of which hand it is.  It is measured inside the palm
+plane, so curling a finger does not leak into the abduction value.
 """
 
 from __future__ import annotations
@@ -143,7 +151,7 @@ def retarget(hand: HandLandmarks) -> JointAngles:
     JointAngles
         All finger joint angles in radians, wrist-relative.
     """
-    pts = _wrist_relative(hand.landmarks)
+    pts = _wrist_relative(hand.landmarks, hand.aspect_ratio)
 
     finger_angles = {
         name: _finger_flexion_abduction(pts, chain)
@@ -170,15 +178,21 @@ def retarget_all(hands: list[HandLandmarks]) -> list[JointAngles]:
 # Internal geometry helpers
 # ---------------------------------------------------------------------------
 
-def _wrist_relative(landmarks: list[Landmark]) -> np.ndarray:
+def _wrist_relative(
+    landmarks: list[Landmark],
+    aspect_ratio: float = 1.0,
+) -> np.ndarray:
     """Return an (N, 3) array of landmarks translated so the wrist is origin.
 
-    The coordinates remain in the same scale as the raw normalized landmarks
-    (roughly 0--1 in x/y, smaller in z).  No further scaling is applied here;
-    the bone-angle computation is scale-invariant by construction.
+    x and z are multiplied by ``aspect_ratio`` (frame width / height) so all
+    three axes share the same scale (units of frame height).  The bone-angle
+    computation is invariant to the overall scale after that.
     """
     pts = np.array([[lm.x, lm.y, lm.z] for lm in landmarks], dtype=np.float64)
     pts -= pts[_WRIST]
+    if aspect_ratio > 0.0:
+        pts[:, 0] *= aspect_ratio
+        pts[:, 2] *= aspect_ratio
     return pts
 
 
@@ -199,6 +213,54 @@ def _angle_between(v1: np.ndarray, v2: np.ndarray) -> float:
     return math.acos(float(np.clip(cos_a, -1.0, 1.0)))
 
 
+def _palm_axes(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return unit (forward, lateral) axes spanning the palm plane.
+
+    forward : along the wrist -> middle-MCP direction (within the palm plane).
+    lateral : perpendicular to forward, pointing from the index side to the
+              pinky side.  Because it is oriented by the landmarks themselves
+              it is the same for a left and a right hand, front or back view.
+    Returns None for a degenerate hand (collapsed landmarks).
+    """
+    index_mcp = pts[_FINGER_CHAINS["index"][0]] - pts[_WRIST]
+    pinky_mcp = pts[_FINGER_CHAINS["pinky"][0]] - pts[_WRIST]
+    middle_mcp = pts[_FINGER_CHAINS["middle"][0]] - pts[_WRIST]
+
+    normal = np.cross(index_mcp, pinky_mcp)
+    n_norm = np.linalg.norm(normal)
+    if n_norm < 1e-9:
+        return None
+    normal /= n_norm
+
+    forward = middle_mcp - np.dot(middle_mcp, normal) * normal
+    f_norm = np.linalg.norm(forward)
+    if f_norm < 1e-9:
+        return None
+    forward /= f_norm
+
+    lateral = np.cross(normal, forward)
+    if np.dot(lateral, pinky_mcp - index_mcp) < 0.0:
+        lateral = -lateral
+    return forward, lateral
+
+
+def _bone_palm_angle(
+    pts: np.ndarray,
+    a: int,
+    b: int,
+    forward: np.ndarray,
+    lateral: np.ndarray,
+) -> float:
+    """Angle of bone a -> b inside the palm plane, relative to ``forward``.
+
+    Positive means leaning toward the pinky side.  Only the in-plane part of
+    the bone is used, so finger curl (which moves the bone out of the plane)
+    does not change the result.
+    """
+    bone = pts[b] - pts[a]
+    return math.atan2(float(np.dot(bone, lateral)), float(np.dot(bone, forward)))
+
+
 def _signed_abduction(
     pts: np.ndarray,
     mcp_idx: int,
@@ -206,31 +268,32 @@ def _signed_abduction(
     reference_finger_mcp: int,
     reference_finger_pip: int,
 ) -> float:
-    """Signed MCP abduction angle relative to a reference finger.
+    """Signed MCP abduction relative to the reference (middle) finger.
 
-    Positive = spreading away from the reference (middle) finger.
-    The sign is determined by the cross product of the palm normal with the
-    spread vector, so it is consistent regardless of hand orientation.
+    Positive = proximal bone leans AWAY from the middle finger; negative =
+    leans toward / across it.  This holds for index, ring and pinky alike
+    (the old version returned a sign tied to which side of the middle finger
+    the finger sat on, so "away" was negative for the index but positive for
+    the ring and pinky).  The middle finger is the reference and returns 0.
     """
-    finger_bone = _vec(pts, mcp_idx, pip_idx)
-    ref_bone = _vec(pts, reference_finger_mcp, reference_finger_pip)
+    if mcp_idx == reference_finger_mcp:
+        return 0.0
+    axes = _palm_axes(pts)
+    if axes is None:
+        return 0.0
+    forward, lateral = axes
 
-    magnitude = _angle_between(finger_bone, ref_bone)
-
-    # Determine sign: cross product gives a vector whose component along the
-    # palm normal indicates which side of the reference finger we're on.
-    cross = np.cross(ref_bone, finger_bone)
-    # Palm normal approximated from wrist -> index-MCP x wrist -> pinky-MCP
-    palm_normal = np.cross(
-        pts[_FINGER_CHAINS["index"][0]] - pts[_WRIST],
-        pts[_FINGER_CHAINS["pinky"][0]] - pts[_WRIST],
+    finger_angle = _bone_palm_angle(pts, mcp_idx, pip_idx, forward, lateral)
+    ref_angle = _bone_palm_angle(
+        pts, reference_finger_mcp, reference_finger_pip, forward, lateral
     )
-    n = np.linalg.norm(palm_normal)
-    if n > 1e-7:
-        palm_normal /= n
+    raw = finger_angle - ref_angle
+    raw = math.atan2(math.sin(raw), math.cos(raw))  # wrap to (-pi, pi]
 
-    sign = math.copysign(1.0, float(np.dot(cross, palm_normal)))
-    return sign * magnitude
+    side = math.copysign(
+        1.0, float(np.dot(pts[mcp_idx] - pts[reference_finger_mcp], lateral))
+    )
+    return side * raw
 
 
 def _finger_flexion_abduction(

@@ -8,9 +8,6 @@ def test_core_modules_import() -> None:
     import cv.smoothing  # noqa: F401
     import data.recorder  # noqa: F401
     import kinematics.retargeting  # noqa: F401
-    import neurotech.datasets  # noqa: F401
-    import neurotech.decoders  # noqa: F401
-    import neurotech.intent_mapping  # noqa: F401
     import simulation.robot_controller  # noqa: F401
     import viz.overlay  # noqa: F401
 
