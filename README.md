@@ -2,6 +2,19 @@
 
 Real-time webcam hand-tracking control for an Allegro Hand simulation.
 
+<p align="center">
+  <img src="docs/media/pick_and_place.gif" width="600" alt="The robot hand picks an apple up off a table, carries it and sets it down gently">
+</p>
+<p align="center">
+  <img src="docs/media/grip_slip.gif" width="49%" alt="Loosening the grip makes the apple slide in the hand; squeezing stops it">
+  <img src="docs/media/bowl_task.gif" width="49%" alt="Bowl task: the apple is placed in the bowl and the round is won">
+</p>
+
+<sub>Pick up and set down &middot; a loose grip slips &middot; the bowl task.
+These clips use scripted hand motion instead of a webcam; everything else
+(contact grasping, gravity, slip, task checks, HUD) is the real simulation.
+Regenerate them with `python docs/make_gifs.py` (needs Pillow).</sub>
+
 The active pipeline is:
 
 ```text
