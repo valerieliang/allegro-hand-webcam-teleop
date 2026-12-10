@@ -95,12 +95,27 @@ _THUMB_CMC_MID = (_THUMB_CMC_LO + _THUMB_CMC_HI) / 2.0   # 0.829
 _THUMB_LAT_MID = (-0.105 + 1.163) / 2.0                  # 0.529
 
 # Allegro command indices that are flexion joints (not spread / thumb CMC).
-_FLEX_JOINTS = (1, 2, 3, 5, 6, 7, 9, 10, 11, 14, 15)
+FLEX_JOINTS = (1, 2, 3, 5, 6, 7, 9, 10, 11, 14, 15)
 
 
 def hand_closure(allegro_cmd: np.ndarray) -> float:
     """Mean flexion (rad) of the finger joints: 0 = open, ~1.2 = fist."""
-    return float(np.mean(np.asarray(allegro_cmd)[list(_FLEX_JOINTS)]))
+    return float(np.mean(np.asarray(allegro_cmd)[list(FLEX_JOINTS)]))
+
+
+# The same joints in the 19-element retargeting array (index/middle/ring
+# mcp, pip, dip flexion + thumb mcp, ip flexion), so both measures share units.
+_RETARGET_FLEX = (0, 1, 2, 4, 5, 6, 8, 9, 10, 17, 18)
+
+
+def retarget_closure(retargeted: np.ndarray) -> float:
+    """``hand_closure`` measured on raw retargeted angles.
+
+    It skips the angle smoother and this controller's per-step velocity cap,
+    which together delay a fast hand opening by ~5 frames; release detection
+    uses this fast signal so letting go feels immediate.
+    """
+    return float(np.mean(np.asarray(retargeted)[list(_RETARGET_FLEX)]))
 
 
 def load_urdf_joint_limits(urdf_path: str | Path = _URDF_PATH) -> tuple[np.ndarray, np.ndarray]:

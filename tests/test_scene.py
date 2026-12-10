@@ -46,6 +46,19 @@ def test_wrist_pose_moves_palm_with_speed_cap(sim: AllegroSimEnv) -> None:
     np.testing.assert_allclose(sim.palm_position(), target, atol=2e-3)
 
 
+def test_blend_steps_glide_at_constant_speed(sim: AllegroSimEnv) -> None:
+    start = sim.palm_position()
+    target = start + np.array([0.0, 0.04, 0.0])
+    sim.set_wrist_pose(target, np.array(_PALM_FORWARD), blend_steps=8)
+    steps = []
+    for _ in range(8):
+        sim.step()
+        steps.append(np.linalg.norm(sim.palm_position() - start))
+    per_step = np.diff([0.0, *steps])
+    np.testing.assert_allclose(per_step, 0.005, atol=1e-4)   # no jump-then-wait
+    np.testing.assert_allclose(sim.palm_position(), target, atol=1e-4)
+
+
 def test_grasped_fruit_follows_hand_and_floats_after_release(sim: AllegroSimEnv) -> None:
     apple = sim.objects.objects[0]
     sim.grasp._attach(apple)
@@ -56,7 +69,13 @@ def test_grasped_fruit_follows_hand_and_floats_after_release(sim: AllegroSimEnv)
     sim.set_wrist_pose(sim.palm_position() + shift, np.array(_PALM_FORWARD))
     _ticks(sim, 20)
     carried = np.asarray(pb.getBasePositionAndOrientation(apple.body_id)[0])
-    np.testing.assert_allclose(carried - start, shift, atol=0.01)
+    np.testing.assert_allclose(carried - start, shift, atol=1e-3)  # rigid, no slip
+
+    # Fingers cannot close past the grab pose (plus a small squeeze).
+    fist = np.full(16, 1.5)
+    capped = sim.grasp.limit_command(fist)
+    grip = sim.grasp._held[apple.body_id].grip
+    assert np.all(capped[[1, 2, 5, 6, 9, 10]] <= grip[[1, 2, 5, 6, 9, 10]] + 0.061)
 
     sim.update_grasp(0.3)            # inside the hysteresis band: still held
     assert sim.held_object_names == ["apple"]
@@ -72,6 +91,21 @@ def test_grasped_fruit_follows_hand_and_floats_after_release(sim: AllegroSimEnv)
     np.testing.assert_allclose(
         pb.getBasePositionAndOrientation(apple.body_id)[0], apple.home, atol=1e-6
     )
+
+
+def test_partial_fast_opening_releases_but_grip_jitter_does_not(sim: AllegroSimEnv) -> None:
+    apple = sim.objects.objects[0]
+    sim.grasp._attach(apple)
+    sim.grasp._peak_grip = 0.0
+    # Holding: smoothed closure stays high; fast signal jitters around 1.0.
+    for fast in (1.0, 0.92, 1.05, 0.9, 1.02):
+        sim.update_grasp(1.0, fast)
+    assert sim.held_object_names == ["apple"]
+    # Fingers open partway (to ~65% of the grip) before the smoothed
+    # closure has even moved: that is a release.
+    sim.update_grasp(1.0, 0.65)
+    assert sim.held_object_names == []
+    sim.reset_objects()
 
 
 def test_grasp_needs_pinch_or_power_grasp() -> None:

@@ -43,6 +43,7 @@ data/*.jsonl
 data/*.csv
 data/sessions/*.jsonl
 data/sessions/*.csv
+data/*.npz
 
 # Downloaded model assets
 models/*.task

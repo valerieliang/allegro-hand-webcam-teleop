@@ -10,20 +10,34 @@ model_asset_url: https://storage.googleapis.com/mediapipe-models/hand_landmarker
 
 urdf_path: simulation/assets/allegro/allegro_hand_right.urdf
 gui: true
-gravity: 0.0
+gravity: 0.0                 # floating scene only; tabletop always uses 9.81
 
 # Interactive scene: hand follows your wrist, reach out and grab fruit.
 # Set to false for the old fixed hand with no objects.
 interactive_scene: true
-# What floats in front of you. Options: apple, green apple, orange, pear,
-# banana, plum, lemon.
+# tabletop: things rest on a table under gravity; pick up, carry, set down.
+# floating: the original zero-g scene where fruit hovers in the air.
+scene_mode: tabletop
+# Tabletop task (T cycles them in-game):
+#   free        just scene_objects, no goal
+#   bowl        put the apple in the bowl
+#   sort        each fruit into the basket of its colour
+#   stack       build a tower of three blocks
+#   mechanisms  open the drawer, pull the lever, turn the knob, press the button
+task: free
+# What's in the scene for the free task (and the floating scene). Options:
+# apple, green apple, orange, pear, banana, plum, lemon, red block,
+# green block, blue block.
 scene_objects: [apple]
+grip_slip: true              # loosen your grip and things slip; squeeze to stop
+demo_dir: data/sessions      # D records demonstrations here
 wrist_hand: right            # the hand you control with: right | left
 wrist_workspace_x: 0.6       # metres the hand travels across the full frame width
 wrist_workspace_z: 0.4       # ...and the full frame height
 wrist_center_z: 0.28
-wrist_depth_gain: 0.4        # move toward the webcam -> reach forward in sim
-wrist_depth_range: 0.25
+wrist_center_y: 0.08         # palm's forward position at the calibrated (C) distance
+wrist_depth_gain: 0.5        # move toward the webcam -> reach forward; raise to reach further
+wrist_depth_range: 0.3       # max reach forward / back from wrist_center_y (m)
 wrist_ref_palm_size: 0.2     # press C in the camera window to recalibrate
 # Wrist smoothing (One Euro filter). min_cutoff: lower = steadier when still.
 # beta: higher = less lag when moving fast. Raise beta if it feels stiff,
@@ -35,6 +49,7 @@ wrist_rotation_min_cutoff: 1.0
 wrist_rotation_beta: 0.6
 grasp_close_rad: 0.35        # close fingers past this (mean flexion) to grab
 grasp_release_rad: 0.22      # open past this to let go
+grasp_release_drop_rad: 0.3  # ...or open this much from your tightest grip (quick release)
 target_hz: 60.0
 limits_path: kinematics/joint_limits.yaml
 

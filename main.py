@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.yaml"
 
 # Config values that are file paths; relative ones are anchored at ROOT.
-_PATH_FIELDS = ("model_asset_path", "urdf_path", "limits_path")
+_PATH_FIELDS = ("model_asset_path", "urdf_path", "limits_path", "demo_dir")
 
 
 def load_config(path: Path = CONFIG_PATH) -> TeleopConfig:

@@ -128,3 +128,12 @@ def test_rejects_bad_settings() -> None:
         WristPoseMapper(chirality="both")
     with pytest.raises(ValueError):
         WristPoseMapper(min_cutoff=0.0)
+
+
+def test_depth_reaches_as_far_forward_as_back() -> None:
+    ref = _palm(scale=0.1)
+    mapper = WristPoseMapper(ref_palm_size=palm_size(ref), depth_gain=0.5, depth_range=1.0)
+    near = mapper.target(_palm(scale=0.15)).position[1]
+    far = mapper.target(_palm(scale=0.1 / 1.5)).position[1]
+    assert near == pytest.approx(0.5 * np.log(1.5), abs=1e-6)   # ~0.2 m for a 1.5x bigger palm
+    assert far == pytest.approx(-near, abs=1e-6)

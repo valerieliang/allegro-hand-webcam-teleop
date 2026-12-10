@@ -234,8 +234,12 @@ class WristPoseMapper:
                         for i in _PALM_POINTS], axis=0)
         u, v = float(palm[0]), float(palm[1])
         size = max(palm_size(hand), 1e-4)
-        # Distance is proportional to 1 / apparent size; nearer -> +Y (forward).
-        depth = self._depth_gain * (1.0 - self._ref_palm_size / size)
+        # Nearer -> +Y (forward).  Log of the size ratio, so moving toward the
+        # webcam reaches as far as moving the same factor away.  The old
+        # gain * (1 - ref/size) saturated forward: the full forward reach
+        # needed the palm ~2.7x bigger on camera (nearly touching the lens),
+        # while pulling back was very sensitive.
+        depth = self._depth_gain * math.log(size / self._ref_palm_size)
         depth = float(np.clip(depth, -self._depth_range, self._depth_range))
         position = self._center + np.array([
             (0.5 - u) * self._workspace_x,     # raw image is not mirrored

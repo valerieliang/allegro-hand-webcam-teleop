@@ -10,6 +10,12 @@ works with zero gravity: you grab fruit "out of the air".
     their new anchor, so you can rearrange the scene or toss things.
   * Objects that leave the play area respawn at their home position.
 
+Tabletop mode (``mode="tabletop"``) turns the hover spring off: objects sit
+on a table under real gravity, you pick them up, carry them and set them down,
+and each landing is reported (``landings``) with how hard it hit, so the HUD
+can tell a gentle placement from a drop.  Objects that fall off the table
+respawn after a moment.
+
 Fruit is built from primitives (no mesh assets): the main body is a collision
 shape, decorations (stems, leaves, banana tips) are visual-only child links so
 each part can have its own colour.
@@ -59,6 +65,12 @@ class FloatingObject:
     phase: float
     anchor: np.ndarray | None = None
     held: bool = False
+    colour: str = ""
+    home_orn: tuple = (0.0, 0.0, 0.0, 1.0)
+    # Tabletop: set on release, cleared when it comes to rest on something.
+    falling: bool = False
+    peak_fall_speed: float = 0.0
+    off_table_time: float = 0.0
 
 
 def _visual(part: _Part, framed: bool = False) -> int:
@@ -218,6 +230,14 @@ def _lemon() -> tuple[list[_Part], list[_Part], float]:
     )
 
 
+def _block(colour: tuple) -> tuple[list[_Part], list[_Part], float]:
+    """6 cm toy block (the Allegro hand is ~1.5x human size)."""
+    h = 0.03
+    return [_Part(pb.GEOM_BOX, colour, half_extents=(h, h, h))], [], 0.08
+
+
+BLOCK_HALF = 0.03
+
 # Recipes by name, each with a home position.  The hand starts with its palm
 # centre at (0, 0, 0.28) facing +Y (forward); the apple waits straight ahead,
 # a short reach away at finger height.  The others sit in an arc beside it.
@@ -229,35 +249,110 @@ FRUIT = {
     "pear": (_pear, (0.14, 0.18, 0.17)),
     "plum": (_plum, (-0.3, 0.16, 0.24)),
     "lemon": (_lemon, (0.3, 0.16, 0.24)),
+    "red block": (lambda: _block((0.85, 0.15, 0.15, 1.0)), (-0.15, 0.16, 0.2)),
+    "green block": (lambda: _block((0.2, 0.7, 0.25, 1.0)), (0.0, 0.16, 0.2)),
+    "blue block": (lambda: _block((0.2, 0.4, 0.9, 1.0)), (0.15, 0.16, 0.2)),
 }
 DEFAULT_OBJECTS = ("apple",)
+
+# Colour category of each object, for the sorting task.
+COLOUR_OF = {
+    "apple": "red", "plum": "red", "red block": "red",
+    "green apple": "green", "pear": "green", "green block": "green",
+    "banana": "yellow", "lemon": "yellow",
+    "orange": "orange", "blue block": "blue",
+}
+
+# Where things sit on the table (x, y) in tabletop mode when no task layout
+# says otherwise: a row just ahead of the hand, the apple in the middle.
+TABLE_HOMES = {
+    "apple": (0.0, 0.22),
+    "orange": (-0.2, 0.26),
+    "green apple": (0.2, 0.26),
+    "banana": (-0.13, 0.17),
+    "pear": (0.13, 0.17),
+    "plum": (-0.32, 0.2),
+    "lemon": (0.32, 0.2),
+    "red block": (-0.15, 0.17),
+    "green block": (0.0, 0.17),
+    "blue block": (0.15, 0.17),
+}
+
+# Tabletop: a free object this far below the table top has fallen off it.
+_OFF_TABLE_DROP = 0.05
+_OFF_TABLE_RESPAWN_S = 1.5
+_MAX_TABLE_SPEED = 3.0       # m/s: only to stop a solver glitch launching things
 
 
 class FloatingObjects:
     """Spawns the fruit and keeps it hovering."""
 
-    def __init__(self, names=DEFAULT_OBJECTS, gravity: float = 0.0) -> None:
+    def __init__(
+        self,
+        names=DEFAULT_OBJECTS,
+        gravity: float = 0.0,
+        mode: str = "floating",
+        homes: dict[str, tuple[float, float]] | None = None,
+        surface_z: float = 0.0,
+    ) -> None:
+        """``mode``: "floating" (hover in the air) or "tabletop" (rest on a
+        surface at ``surface_z`` under gravity).  ``homes`` overrides the
+        tabletop (x, y) spot of any object."""
         unknown = [n for n in names if n not in FRUIT]
         if unknown:
             raise ValueError(f"Unknown objects {unknown}; choose from {sorted(FRUIT)}.")
+        if mode not in ("floating", "tabletop"):
+            raise ValueError(f"Unknown object mode {mode!r}.")
         self._gravity = gravity
         self._time = 0.0
+        self.mode = mode
+        self.surface_z = surface_z
+        self.landings: list[tuple[str, float]] = []   # (name, impact speed m/s)
         self.objects: list[FloatingObject] = []
+        tabletop = mode == "tabletop"
         for i, name in enumerate(names):
             recipe, home = FRUIT[name]
             parts, decorations, mass = recipe()
+            orn = _quat(0.0, 0.0, 0.25 * i)
+            if tabletop:
+                xy = (homes or {}).get(name, TABLE_HOMES.get(name, home[:2]))
+                home = (xy[0], xy[1], surface_z + 0.2)
             home_arr = np.array(home, dtype=np.float64)
-            body = _build(parts, decorations, mass, home_arr,
-                          _quat(0.0, 0.0, 0.25 * i))
-            pb.changeDynamics(body, -1, lateralFriction=1.2, rollingFriction=0.002,
-                              spinningFriction=0.002, linearDamping=0.4,
-                              angularDamping=0.6)
+            body = _build(parts, decorations, mass, home_arr, orn)
+            if tabletop:
+                # Lower it until its lowest point just touches the table.
+                bottom = min(pb.getAABB(body, link)[0][2]
+                             for link in range(-1, pb.getNumJoints(body)))
+                home_arr[2] -= bottom - surface_z - 0.0005
+                pb.resetBasePositionAndOrientation(body, home_arr.tolist(), orn)
+                # Rolling friction and angular damping so round fruit stops
+                # instead of rolling off the table forever.
+                pb.changeDynamics(body, -1, lateralFriction=1.0, rollingFriction=0.01,
+                                  spinningFriction=0.005, linearDamping=0.05,
+                                  angularDamping=0.5, restitution=0.05)
+            else:
+                pb.changeDynamics(body, -1, lateralFriction=1.2, rollingFriction=0.002,
+                                  spinningFriction=0.002, linearDamping=0.4,
+                                  angularDamping=0.6)
             total_mass = sum(pb.getDynamicsInfo(body, link)[0]
                              for link in range(-1, pb.getNumJoints(body)))
             self.objects.append(FloatingObject(
                 name=name, body_id=body, home=home_arr, mass=total_mass,
-                phase=1.7 * i, anchor=home_arr.copy(),
+                phase=1.7 * i, anchor=None if tabletop else home_arr.copy(),
+                colour=COLOUR_OF.get(name, ""), home_orn=orn,
             ))
+
+    def by_name(self, name: str) -> FloatingObject | None:
+        for obj in self.objects:
+            if obj.name == name:
+                return obj
+        return None
+
+    def remove(self) -> None:
+        """Delete every object from the simulation."""
+        for obj in self.objects:
+            pb.removeBody(obj.body_id)
+        self.objects.clear()
 
     @property
     def body_ids(self) -> list[int]:
@@ -272,6 +367,9 @@ class FloatingObjects:
     def apply_forces(self, dt: float) -> None:
         """Hover spring + gravity compensation; call before every physics step."""
         self._time += dt
+        if self.mode == "tabletop":
+            self._tabletop_step(dt)
+            return
         omega = 2.0 * math.pi / _BOB_PERIOD
         for obj in self.objects:
             pos, _ = pb.getBasePositionAndOrientation(obj.body_id)
@@ -301,14 +399,59 @@ class FloatingObjects:
             pb.applyExternalForce(obj.body_id, -1, force.tolist(), pos.tolist(),
                                   pb.WORLD_FRAME)
 
+    def _tabletop_step(self, dt: float) -> None:
+        """Real gravity does the work; watch for landings and fallen fruit."""
+        for obj in self.objects:
+            if obj.held:
+                continue
+            pos, _ = pb.getBasePositionAndOrientation(obj.body_id)
+            pos = np.asarray(pos)
+            if np.linalg.norm(pos[:2]) > _PLAY_RADIUS or pos[2] < _FLOOR_RESPAWN_Z:
+                self.respawn(obj)
+                continue
+            if pos[2] < self.surface_z - _OFF_TABLE_DROP:
+                obj.off_table_time += dt
+                if obj.off_table_time > _OFF_TABLE_RESPAWN_S:
+                    self.respawn(obj)
+                    continue
+            else:
+                obj.off_table_time = 0.0
+            vel, ang = pb.getBaseVelocity(obj.body_id)
+            vel = np.asarray(vel)
+            speed = float(np.linalg.norm(vel))
+            if speed > _MAX_TABLE_SPEED:
+                pb.resetBaseVelocity(obj.body_id, (vel * _MAX_TABLE_SPEED / speed).tolist(), ang)
+            if obj.falling:
+                obj.peak_fall_speed = max(obj.peak_fall_speed, speed)
+                if speed < _SETTLE_SPEED and self._resting_on_something(obj.body_id):
+                    obj.falling = False
+                    self.landings.append((obj.name, obj.peak_fall_speed))
+
+    @staticmethod
+    def _resting_on_something(body: int) -> bool:
+        return any(c[9] > 0.0 for c in pb.getContactPoints(bodyA=body))
+
+    def is_resting(self, obj: FloatingObject, max_speed: float = 0.05) -> bool:
+        """Free, nearly still, and touching something (for task checks)."""
+        if obj.held:
+            return False
+        vel, _ = pb.getBaseVelocity(obj.body_id)
+        return (float(np.linalg.norm(vel)) < max_speed
+                and self._resting_on_something(obj.body_id))
+
     def release(self, obj: FloatingObject) -> None:
         obj.held = False
         obj.anchor = None
+        obj.falling = True
+        obj.peak_fall_speed = 0.0
 
     def respawn(self, obj: FloatingObject) -> None:
-        pb.resetBasePositionAndOrientation(obj.body_id, obj.home.tolist(), _IDENTITY)
+        orn = obj.home_orn if self.mode == "tabletop" else _IDENTITY
+        pb.resetBasePositionAndOrientation(obj.body_id, obj.home.tolist(), orn)
         pb.resetBaseVelocity(obj.body_id, [0, 0, 0], [0, 0, 0])
-        obj.anchor = obj.home.copy()
+        obj.anchor = None if self.mode == "tabletop" else obj.home.copy()
+        obj.falling = False
+        obj.off_table_time = 0.0
 
     def reset(self) -> None:
         """Send every free object back home."""
