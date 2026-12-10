@@ -94,6 +94,14 @@ _THUMB_CMC_MID = (_THUMB_CMC_LO + _THUMB_CMC_HI) / 2.0   # 0.829
 # is outside the middle of this joint's range.)
 _THUMB_LAT_MID = (-0.105 + 1.163) / 2.0                  # 0.529
 
+# Allegro command indices that are flexion joints (not spread / thumb CMC).
+_FLEX_JOINTS = (1, 2, 3, 5, 6, 7, 9, 10, 11, 14, 15)
+
+
+def hand_closure(allegro_cmd: np.ndarray) -> float:
+    """Mean flexion (rad) of the finger joints: 0 = open, ~1.2 = fist."""
+    return float(np.mean(np.asarray(allegro_cmd)[list(_FLEX_JOINTS)]))
+
 
 def load_urdf_joint_limits(urdf_path: str | Path = _URDF_PATH) -> tuple[np.ndarray, np.ndarray]:
     """Read lower/upper limits for joint_0.0 .. joint_15.0 from the URDF."""

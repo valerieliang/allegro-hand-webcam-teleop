@@ -11,6 +11,30 @@ model_asset_url: https://storage.googleapis.com/mediapipe-models/hand_landmarker
 urdf_path: simulation/assets/allegro/allegro_hand_right.urdf
 gui: true
 gravity: 0.0
+
+# Interactive scene: hand follows your wrist, reach out and grab fruit.
+# Set to false for the old fixed hand with no objects.
+interactive_scene: true
+# What floats in front of you. Options: apple, green apple, orange, pear,
+# banana, plum, lemon.
+scene_objects: [apple]
+wrist_hand: right            # the hand you control with: right | left
+wrist_workspace_x: 0.6       # metres the hand travels across the full frame width
+wrist_workspace_z: 0.4       # ...and the full frame height
+wrist_center_z: 0.28
+wrist_depth_gain: 0.4        # move toward the webcam -> reach forward in sim
+wrist_depth_range: 0.25
+wrist_ref_palm_size: 0.2     # press C in the camera window to recalibrate
+# Wrist smoothing (One Euro filter). min_cutoff: lower = steadier when still.
+# beta: higher = less lag when moving fast. Raise beta if it feels stiff,
+# lower min_cutoff if it jitters.
+wrist_min_cutoff: 1.5
+wrist_beta: 6.0
+wrist_depth_min_cutoff: 0.8
+wrist_rotation_min_cutoff: 1.0
+wrist_rotation_beta: 0.6
+grasp_close_rad: 0.35        # close fingers past this (mean flexion) to grab
+grasp_release_rad: 0.22      # open past this to let go
 target_hz: 60.0
 limits_path: kinematics/joint_limits.yaml
 
@@ -18,12 +42,13 @@ limits_path: kinematics/joint_limits.yaml
 landmark_smoothing_alpha: 0.45
 hand_min_score: 0.35
 hand_hold_frames: 3
-angle_smoothing_alpha: 0.35
+angle_smoothing_alpha: 0.5
 angle_deadband_rad: 0.015
 angle_max_step_rad: 0.22
 
 show_camera: true
 camera_window: Hand Tracking
+mirror_preview: true         # selfie-style preview, matches the sim view
 handedness_display: mediapipe
 camera_window_x: 0
 camera_window_y: 30

@@ -3,6 +3,12 @@
 Wires the full pipeline at a fixed control rate:
 
   Camera -> HandTracker -> retarget() -> AllegroController -> AllegroSimEnv
+  HandTracker -> WristPoseMapper (palm position + orientation) -> sim base
+
+With ``interactive_scene`` on, the hand flies around a scene of hovering fruit
+and can grab it (see simulation/objects.py and simulation/grasp.py).
+
+Keys (camera window focused): Q quit, R reset fruit, C calibrate depth.
 
 Notes:
   - Camera window pinned to top-left; PyBullet GUI spawns to the right.
@@ -28,7 +34,8 @@ from cv.camera import open_camera, read_frame
 from cv.hand_tracker import HandTracker
 from cv.smoothing import AngleSmoother, HandLandmarkSmoother
 from kinematics.retargeting import retarget_all
-from simulation.robot_controller import AllegroController
+from kinematics.wrist_pose import WristPoseMapper
+from simulation.robot_controller import AllegroController, hand_closure
 from viz.overlay import draw_hands
 
 # Never advance physics by more than this many timesteps in one loop pass
@@ -61,6 +68,34 @@ class TeleopConfig:
     gui: bool = True
     gravity: float = 0.0
 
+    # Interactive scene: floor, hovering fruit, movable wrist, grasping.
+    interactive_scene: bool = True
+    # Physical hand the user controls with ("right" or "left"); the palm
+    # normal direction depends on it.
+    wrist_hand: str = "right"
+    # Objects floating in the scene (names from simulation/objects.py FRUIT).
+    scene_objects: tuple[str, ...] = ("apple",)
+    # Workspace (metres) covered when the palm crosses the whole camera frame.
+    wrist_workspace_x: float = 0.6
+    wrist_workspace_z: float = 0.4
+    wrist_center_z: float = 0.28
+    # Depth from apparent palm size: gain (m) and clamp (+/- m).
+    wrist_depth_gain: float = 0.4
+    wrist_depth_range: float = 0.25
+    # Palm size (frame-height units) that maps to depth 0; press C to set it.
+    wrist_ref_palm_size: float = 0.2
+    # One Euro smoothing: min_cutoff (Hz) = smoothing when still (lower is
+    # steadier); beta = how fast it loosens up when you move (higher is
+    # snappier).  Depth and rotation are noisier, so they have their own.
+    wrist_min_cutoff: float = 1.5
+    wrist_beta: float = 6.0
+    wrist_depth_min_cutoff: float = 0.8
+    wrist_rotation_min_cutoff: float = 1.0
+    wrist_rotation_beta: float = 0.6
+    # Grasp assist hysteresis on mean finger flexion (rad).
+    grasp_close_rad: float = 0.35
+    grasp_release_rad: float = 0.22
+
     # Control rate. The loop advances physics by real elapsed time, so a lower
     # achieved rate only reduces smoothness, not the speed of the hand.
     target_hz: float = 60.0
@@ -77,6 +112,8 @@ class TeleopConfig:
     # Display
     show_camera: bool = True
     camera_window: str = "Hand Tracking"
+    # Show the camera preview like a mirror (matches the first-person sim).
+    mirror_preview: bool = True
     handedness_display: str = "mediapipe"
 
     # Camera window screen position (pixels from top-left of monitor)
@@ -104,6 +141,7 @@ class TeleopLoop:
         self._hand_smoother: HandLandmarkSmoother | None = None
         self._angle_smoother: AngleSmoother | None = None
         self._pb: Any | None = None
+        self._wrist: WristPoseMapper | None = None
 
     def _setup(self) -> None:
         cfg = self._cfg
@@ -132,6 +170,22 @@ class TeleopLoop:
         )
 
         self._sim = self._create_sim_backend()
+
+        if cfg.interactive_scene:
+            self._wrist = WristPoseMapper(
+                workspace_x=cfg.wrist_workspace_x,
+                workspace_z=cfg.wrist_workspace_z,
+                center=(0.0, 0.0, cfg.wrist_center_z),
+                depth_gain=cfg.wrist_depth_gain,
+                depth_range=cfg.wrist_depth_range,
+                ref_palm_size=cfg.wrist_ref_palm_size,
+                chirality=cfg.wrist_hand,
+                min_cutoff=cfg.wrist_min_cutoff,
+                beta=cfg.wrist_beta,
+                depth_min_cutoff=cfg.wrist_depth_min_cutoff,
+                rotation_min_cutoff=cfg.wrist_rotation_min_cutoff,
+                rotation_beta=cfg.wrist_rotation_beta,
+            )
 
         self._controller = AllegroController(
             limits_path=cfg.limits_path,
@@ -181,6 +235,11 @@ class TeleopLoop:
             # -- 4. Simulate -----------------------------------------
             try:
                 self._sim.set_joint_angles(allegro_cmd)
+                if self._wrist is not None:
+                    pose = self._wrist.update(active_hand)
+                    if pose is not None:
+                        self._sim.set_wrist_pose(pose.position, pose.quaternion)
+                    self._sim.update_grasp(hand_closure(allegro_cmd))
                 for _ in range(self._substeps_for(loop_dt)):
                     self._sim.step()
             except self._pb.error:
@@ -194,6 +253,8 @@ class TeleopLoop:
                 )
                 # Scale connections to match the smaller display frame.
                 display = draw_hands(display, hands, self._tracker.connections)
+                if cfg.mirror_preview:
+                    display = cv2.flip(display, 1)
                 fps = 1.0 / max(time.perf_counter() - t0, 1e-6)
                 _draw_hud(
                     display,
@@ -201,10 +262,15 @@ class TeleopLoop:
                     active_hand,
                     source_label,
                     cfg.handedness_display,
+                    held=getattr(self._sim, "held_object_names", []),
+                    touching=self._sim.touch_summary() if self._wrist else [],
+                    interactive=self._wrist is not None,
                 )
                 cv2.imshow(cfg.camera_window, display)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
                     break
+                self._handle_key(key, active_hand)
 
             # -- 6. Timing ------------------------------------------
             elapsed = time.perf_counter() - t0
@@ -235,7 +301,22 @@ class TeleopLoop:
         timestep = float(getattr(self._sim, "timestep", _DEFAULT_TIMESTEP))
         return max(1, min(_MAX_SUBSTEPS, round(loop_dt / timestep)))
 
+    def _handle_key(self, key: int, active_hand: object | None) -> None:
+        if self._wrist is None:
+            return
+        if key == ord("r"):
+            self._sim.reset_objects()
+            print("[teleop] Fruit reset.")
+        elif key == ord("c") and active_hand is not None:
+            self._wrist.calibrate(active_hand)
+            print("[teleop] Depth calibrated: this distance is now the centre.")
+
     def _validate_config(self) -> None:
+        if self._cfg.wrist_hand not in ("left", "right"):
+            raise ValueError(
+                f"Unsupported wrist_hand {self._cfg.wrist_hand!r}; "
+                "expected 'left' or 'right'."
+            )
         valid_handedness = {"mediapipe", "mirrored"}
         if self._cfg.handedness_display not in valid_handedness:
             raise ValueError(
@@ -259,6 +340,10 @@ class TeleopLoop:
             urdf_path=cfg.urdf_path,
             gui=cfg.gui,
             gravity=cfg.gravity,
+            scene=cfg.interactive_scene,
+            scene_objects=tuple(cfg.scene_objects),
+            grasp_close_rad=cfg.grasp_close_rad,
+            grasp_release_rad=cfg.grasp_release_rad,
         )
 
     def _read_smoothed_hands(
@@ -291,6 +376,9 @@ def _draw_hud(
     active_hand: object | None,
     source_label: str,
     handedness_display: str,
+    held: list[str] | None = None,
+    interactive: bool = False,
+    touching: list[str] | None = None,
 ) -> None:
     """Burn FPS, hand label, and control status onto the display frame."""
     h, w = frame.shape[:2]
@@ -345,8 +433,21 @@ def _draw_hud(
             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 80, 255), 2, cv2.LINE_AA,
         )
 
-    # Quit hint - bottom right
-    hint = "Q to quit"
+    if held:
+        cv2.putText(
+            frame, "HOLDING: " + ", ".join(held).upper(),
+            (12, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (60, 255, 255), 2, cv2.LINE_AA,
+        )
+    elif touching:
+        # Shows which parts are on the fruit, so you can feel out the grasp:
+        # a grab needs thumb + a finger, or palm + two fingers.
+        cv2.putText(
+            frame, "TOUCHING: " + " + ".join(touching),
+            (12, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (200, 200, 255), 2, cv2.LINE_AA,
+        )
+
+    # Key hints - bottom right
+    hint = "Q quit  R reset fruit  C calibrate" if interactive else "Q to quit"
     (hw, _), _ = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
     cv2.putText(
         frame, hint,
